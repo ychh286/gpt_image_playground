@@ -1,8 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { strToU8, zipSync } from 'fflate'
 import { DEFAULT_PARAMS } from './types'
 import { createDefaultFalProfile, createDefaultOpenAIProfile, DEFAULT_RESPONSES_MODEL, DEFAULT_SETTINGS, normalizeSettings } from './lib/apiProfiles'
-import type { AgentConversation, ExportData, StoredImage, StoredImageThumbnail, TaskRecord } from './types'
+import type { AgentConversation, ExportData, ResponsesOutputItem, StoredImage, StoredImageThumbnail, TaskRecord } from './types'
 import { getSelectedImageMentionLabel } from './lib/promptImageMentions'
 vi.mock('./lib/db', () => {
   const tasks = new Map<string, TaskRecord>()
@@ -95,7 +95,7 @@ vi.mock('./lib/agentApi', () => ({
     }
   }),
 }))
-import { clearAgentConversations, clearImages, getAllAgentConversations, getAllTasks, putAgentConversation, putImage, putTask as putDbTask } from './lib/db'
+import { clearAgentConversations, clearImages, clearTasks as clearDbTasks, getAllAgentConversations, getAllTasks, putAgentConversation, putImage, putTask as putDbTask } from './lib/db'
 import { callAgentResponsesApi, callBatchImageSingle } from './lib/agentApi'
 import { cleanStaleAgentInputDrafts, deleteAgentRoundFromConversation, editOutputs, getActiveAgentRounds, getErrorToastMessage, getPersistedState, getTaskApiProfile, importData, initStore, markInterruptedOpenAIRunningTasks, migratePersistedState, regenerateAgentAssistantMessage, remapAgentRoundMentionsForPathChange, removeTask, reuseConfig, submitAgentMessage, submitTask, useStore } from './store'
 
@@ -147,6 +147,14 @@ function importFile(data: ExportData): File {
   const zipped = zipSync({ 'manifest.json': strToU8(JSON.stringify(data)) })
   const buffer = zipped.buffer.slice(zipped.byteOffset, zipped.byteOffset + zipped.byteLength)
   return { arrayBuffer: async () => buffer } as File
+}
+
+async function waitForCondition(condition: () => boolean, attempts = 30) {
+  for (let i = 0; i < attempts; i++) {
+    if (condition()) return
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+  expect(condition()).toBe(true)
 }
 
 describe('mask draft lifecycle in store actions', () => {
@@ -1513,6 +1521,253 @@ describe('agent batch reference resolution', () => {
     const batchArgs = vi.mocked(callBatchImageSingle).mock.calls[0][0]
     expect(batchArgs.referenceImageDataUrls).toEqual([imageA.dataUrl])
     expect(batchArgs.referenceIds).toEqual(['round-3-reference-1'])
+  })
+})
+
+describe('agent running task finalization', () => {
+  let dateNowSpy: { mockRestore: () => void } | null = null
+  const responsesProfile = createDefaultOpenAIProfile({
+    id: 'responses-profile',
+    apiKey: 'test-key',
+    apiMode: 'responses',
+    model: DEFAULT_RESPONSES_MODEL,
+  })
+  const streamProfile = createDefaultOpenAIProfile({
+    id: 'stream-profile',
+    apiKey: 'test-key',
+    apiMode: 'responses',
+    model: DEFAULT_RESPONSES_MODEL,
+    streamImages: true,
+  })
+
+  beforeEach(async () => {
+    await clearDbTasks()
+    await clearImages()
+    await clearAgentConversations()
+    vi.mocked(callAgentResponsesApi).mockReset()
+    vi.mocked(callBatchImageSingle).mockReset()
+    useStore.setState({
+      settings: normalizeSettings({
+        ...DEFAULT_SETTINGS,
+        apiKey: 'test-key',
+        apiMode: 'responses',
+        model: DEFAULT_RESPONSES_MODEL,
+        profiles: [responsesProfile, streamProfile],
+        activeProfileId: responsesProfile.id,
+      }),
+      prompt: '画两张图',
+      inputImages: [],
+      maskDraft: null,
+      maskEditorImageId: null,
+      params: { ...DEFAULT_PARAMS },
+      appMode: 'agent',
+      tasks: [],
+      agentConversations: [agentConversation({ id: 'conversation-a' })],
+      activeAgentConversationId: 'conversation-a',
+      agentEditingRoundId: null,
+      showToast: vi.fn(),
+      setConfirmDialog: vi.fn(),
+    })
+  })
+
+  afterEach(() => {
+    dateNowSpy?.mockRestore()
+    dateNowSpy = null
+  })
+
+  it('marks precreated batch tasks error when batch items return no image or reject', async () => {
+    vi.mocked(callAgentResponsesApi)
+      .mockResolvedValueOnce({
+        text: '',
+        images: [],
+        outputItems: [{
+          type: 'function_call',
+          name: 'generate_image_batch',
+          call_id: 'batch-call',
+          arguments: JSON.stringify({
+            images: [
+              { id: 'missing', prompt: '缺图' },
+              { id: 'rejected', prompt: '拒绝' },
+            ],
+          }),
+        }],
+        responseId: 'response-1',
+      })
+      .mockResolvedValueOnce({
+        text: '完成',
+        images: [],
+        outputItems: [{ type: 'message', content: [{ type: 'output_text', text: '完成' }] }],
+        responseId: 'response-2',
+      })
+    vi.mocked(callBatchImageSingle)
+      .mockResolvedValueOnce({
+        batchItemId: 'missing',
+        image: null,
+        error: '接口未返回图片数据',
+      })
+      .mockRejectedValueOnce(new Error('batch rejected'))
+
+    await submitAgentMessage()
+    await waitForCondition(() => useStore.getState().agentConversations[0]?.rounds[0]?.status === 'done')
+
+    const state = useStore.getState()
+    const round = state.agentConversations[0].rounds[0]
+    const missingTask = state.tasks.find((item) => item.prompt === '缺图')
+    const rejectedTask = state.tasks.find((item) => item.prompt === '拒绝')
+    expect(missingTask).toMatchObject({
+      status: 'error',
+      error: '接口未返回图片数据',
+      outputImages: [],
+      agentBatchCallId: 'batch-call',
+      agentRoundId: round.id,
+    })
+    expect(rejectedTask).toMatchObject({
+      status: 'error',
+      error: 'batch rejected',
+      outputImages: [],
+      agentBatchCallId: 'batch-call',
+      agentRoundId: round.id,
+    })
+    expect(round.outputTaskIds).toEqual(expect.arrayContaining([missingTask?.id, rejectedTask?.id]))
+    expect(state.tasks.filter((item) => round.outputTaskIds.includes(item.id)).map((item) => item.status)).not.toContain('running')
+    const functionOutput = round.responseOutput?.find((item) => item.type === 'function_call_output')?.output ?? ''
+    expect(functionOutput).toContain('"status":"error"')
+    expect(functionOutput).toContain('batch rejected')
+  })
+
+  it('marks streaming Agent tasks error when the Agent request rejects after a tool starts', async () => {
+    useStore.setState((state) => ({
+      settings: normalizeSettings({
+        ...state.settings,
+        activeProfileId: streamProfile.id,
+      }),
+      prompt: '画一张图',
+    }))
+    vi.mocked(callAgentResponsesApi).mockImplementationOnce(async (opts) => {
+      await opts.onImageToolStarted?.({ toolCallId: 'tool-before-error' })
+      throw new Error('Agent boom')
+    })
+
+    await submitAgentMessage()
+    await waitForCondition(() => useStore.getState().agentConversations[0]?.rounds[0]?.status === 'error')
+
+    const state = useStore.getState()
+    const round = state.agentConversations[0].rounds[0]
+    const failedTask = state.tasks.find((item) => item.agentToolCallId === 'tool-before-error')
+    expect(round.error).toContain('Agent boom')
+    expect(failedTask).toMatchObject({
+      status: 'error',
+      error: expect.stringContaining('Agent boom'),
+      outputImages: [],
+      agentRoundId: round.id,
+    })
+    expect(failedTask?.finishedAt).toEqual(expect.any(Number))
+    expect(failedTask?.elapsed).toEqual(expect.any(Number))
+  })
+
+  it('marks a completed image_generation_call without image data as an error task', async () => {
+    useStore.setState((state) => ({
+      settings: normalizeSettings({
+        ...state.settings,
+        activeProfileId: streamProfile.id,
+      }),
+      prompt: '画一张图',
+    }))
+    const outputItems: ResponsesOutputItem[] = [{ type: 'image_generation_call', id: 'empty-image-call', status: 'completed' }]
+    vi.mocked(callAgentResponsesApi).mockImplementationOnce(async (opts) => {
+      await opts.onImageToolStarted?.({ toolCallId: 'empty-image-call' })
+      opts.onOutputItems?.(outputItems)
+      return {
+        text: '',
+        images: [],
+        outputItems,
+        responseId: 'response-empty',
+        rawResponsePayload: JSON.stringify({ output: outputItems }),
+      }
+    })
+
+    await submitAgentMessage()
+    await waitForCondition(() => useStore.getState().agentConversations[0]?.rounds[0]?.status === 'done')
+
+    const state = useStore.getState()
+    const failedTask = state.tasks.find((item) => item.agentToolCallId === 'empty-image-call')
+    const assistantMessage = state.agentConversations[0].messages.find((item) => item.role === 'assistant')
+    expect(failedTask).toMatchObject({
+      status: 'error',
+      error: expect.stringContaining('未返回图片数据'),
+      outputImages: [],
+      rawResponsePayload: expect.stringContaining('image_generation_call'),
+    })
+    expect(assistantMessage?.content).toBe('图像生成失败，请查看任务卡片错误。')
+    expect(state.showToast).toHaveBeenCalledWith('Agent 图像生成失败', 'error')
+  })
+
+  it('recovers stale Agent running tasks and rounds as interrupted during initStore', async () => {
+    dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(10_000)
+    await putDbTask(task({
+      id: 'agent-running-task',
+      apiProvider: 'openai',
+      status: 'running',
+      sourceMode: 'agent',
+      agentConversationId: 'conversation-a',
+      agentRoundId: 'round-a',
+      agentMessageId: 'assistant-a',
+      agentToolCallId: 'tool-a',
+      outputImages: [],
+      createdAt: 1_000,
+      finishedAt: null,
+      elapsed: null,
+    }))
+    const staleConversation = agentConversation({
+      id: 'conversation-a',
+      activeRoundId: 'round-a',
+      rounds: [{
+        id: 'round-a',
+        index: 1,
+        parentRoundId: null,
+        userMessageId: 'user-a',
+        assistantMessageId: 'assistant-a',
+        prompt: '画一张图',
+        inputImageIds: [],
+        outputTaskIds: ['agent-running-task'],
+        status: 'running',
+        error: null,
+        createdAt: 1_000,
+        finishedAt: null,
+      }],
+      messages: [
+        { id: 'user-a', role: 'user', content: '画一张图', roundId: 'round-a', createdAt: 1_000 },
+        { id: 'assistant-a', role: 'assistant', content: '生成中', roundId: 'round-a', outputTaskIds: ['agent-running-task'], createdAt: 1_000 },
+      ],
+    })
+    useStore.setState({
+      agentConversations: [staleConversation],
+      activeAgentConversationId: 'conversation-a',
+      tasks: [],
+    })
+    await putAgentConversation(staleConversation)
+
+    await initStore()
+
+    const taskAfterInit = useStore.getState().tasks.find((item) => item.id === 'agent-running-task')
+    const conversation = useStore.getState().agentConversations[0]
+    const storedTasks = await getAllTasks()
+    const storedConversations = await getAllAgentConversations()
+    expect(taskAfterInit).toMatchObject({
+      status: 'error',
+      error: expect.stringContaining('请求中断'),
+      finishedAt: 10_000,
+      elapsed: 9_000,
+    })
+    expect(conversation.rounds[0]).toMatchObject({
+      status: 'error',
+      error: expect.stringContaining('请求中断'),
+      outputTaskIds: ['agent-running-task'],
+      finishedAt: 10_000,
+    })
+    expect(conversation.messages.find((item) => item.id === 'assistant-a')?.content).toContain('请求失败：请求中断')
+    expect(storedTasks.find((item) => item.id === 'agent-running-task')?.status).toBe('error')
+    expect(storedConversations[0].rounds[0].status).toBe('error')
   })
 })
 

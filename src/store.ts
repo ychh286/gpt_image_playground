@@ -76,6 +76,8 @@ let agentConversationPersistenceReady = false
 let agentConversationMigrationPending = false
 const OPENAI_INTERRUPTED_ERROR = '请求中断'
 const AGENT_STOPPED_MESSAGE = '已停止生成。'
+const AGENT_IMAGE_NO_RESULT_MESSAGE = '图像工具调用结束但未返回图片数据'
+const AGENT_IMAGE_FAILED_MESSAGE = '图像生成失败，请查看任务卡片错误。'
 const AGENT_CONVERSATION_TITLE_MAX_LENGTH = 28
 const ERROR_TOAST_MAX_LENGTH = 80
 type ToastType = 'info' | 'success' | 'error'
@@ -1570,6 +1572,72 @@ export function markInterruptedOpenAIRunningTasks(tasks: TaskRecord[], now = Dat
   return { tasks: updatedTasks, interruptedTasks }
 }
 
+function markInterruptedAgentRunningRounds(conversations: AgentConversation[], now = Date.now()) {
+  let changed = false
+  const errorContent = `请求失败：${OPENAI_INTERRUPTED_ERROR}`
+
+  const updatedConversations = conversations.map((conversation) => {
+    let conversationChanged = false
+    let messages = conversation.messages
+    const rounds = conversation.rounds.map((round) => {
+      const isInterruptedRound = round.status === 'running' ||
+        (round.status === 'error' && round.error === '上次请求已中断' && round.finishedAt == null)
+      if (!isInterruptedRound) return round
+
+      conversationChanged = true
+      const outputTaskIds = round.outputTaskIds
+      const existingAssistantMessage = round.assistantMessageId
+        ? messages.find((message) => message.id === round.assistantMessageId)
+        : messages.find((message) => message.roundId === round.id && message.role === 'assistant')
+      const assistantMessageId = existingAssistantMessage?.id ?? round.assistantMessageId ?? genId()
+
+      if (existingAssistantMessage) {
+        messages = messages.map((message) =>
+          message.id === existingAssistantMessage.id
+            ? {
+                ...message,
+                content: message.content.trim() ? `${message.content.trimEnd()}\n\n${errorContent}` : errorContent,
+                ...(outputTaskIds.length > 0 ? { outputTaskIds } : {}),
+              }
+            : message,
+        )
+      } else {
+        messages = [
+          ...messages,
+          {
+            id: assistantMessageId,
+            role: 'assistant',
+            content: errorContent,
+            roundId: round.id,
+            ...(outputTaskIds.length > 0 ? { outputTaskIds } : {}),
+            createdAt: now,
+          },
+        ]
+      }
+
+      return {
+        ...round,
+        assistantMessageId,
+        outputTaskIds,
+        status: 'error' as const,
+        error: OPENAI_INTERRUPTED_ERROR,
+        finishedAt: now,
+      }
+    })
+
+    if (!conversationChanged) return conversation
+    changed = true
+    return {
+      ...conversation,
+      updatedAt: now,
+      rounds,
+      messages,
+    }
+  })
+
+  return { conversations: updatedConversations, changed }
+}
+
 function clearOpenAIWatchdogTimer(taskId: string) {
   const timer = openAIWatchdogTimers.get(taskId)
   if (timer) clearTimeout(timer)
@@ -1920,9 +1988,15 @@ export async function initStore() {
   if (shouldRewritePersistedLocalState) {
     useStore.setState({})
   }
-  const { tasks: markedTasks, interruptedTasks } = markInterruptedOpenAIRunningTasks(storedTasks)
+  const interruptedAt = Date.now()
+  const { tasks: markedTasks, interruptedTasks } = markInterruptedOpenAIRunningTasks(storedTasks, interruptedAt)
   const interruptedTaskIds = new Set(interruptedTasks.map((task) => task.id))
   const tasks = markedTasks.map(getPersistableTask)
+  const interruptedAgentRounds = markInterruptedAgentRunningRounds(useStore.getState().agentConversations, interruptedAt)
+  if (interruptedAgentRounds.changed) {
+    useStore.setState({ agentConversations: interruptedAgentRounds.conversations })
+    await replaceStoredAgentConversations(interruptedAgentRounds.conversations)
+  }
   await Promise.all(tasks
     .filter((task, index) => interruptedTaskIds.has(task.id) || task.rawResponsePayload !== markedTasks[index]?.rawResponsePayload)
     .map((task) => putTask(task)))
@@ -2231,24 +2305,46 @@ function appendAgentStoppedMessage(content: string) {
   return `${trimmed}\n\n${AGENT_STOPPED_MESSAGE}`
 }
 
-function markAgentRoundTasksStopped(conversationId: string, roundId: string, now = Date.now()) {
+function failRunningAgentTask(taskId: string, error: string, now = Date.now(), rawResponsePayload?: string) {
+  const task = useStore.getState().tasks.find((item) => item.id === taskId)
+  if (!task || task.status !== 'running') return false
+
+  const patch: Partial<TaskRecord> = {
+    status: 'error',
+    error,
+    falRecoverable: false,
+    customRecoverable: false,
+    finishedAt: now,
+    elapsed: Math.max(0, now - task.createdAt),
+  }
+  if (rawResponsePayload) patch.rawResponsePayload = rawResponsePayload
+  updateTaskInStore(taskId, patch)
+  return true
+}
+
+function failRunningAgentRoundTasks(
+  conversationId: string,
+  roundId: string,
+  error: string,
+  now = Date.now(),
+  taskIds?: Iterable<string>,
+) {
+  const taskIdSet = taskIds ? new Set(taskIds) : null
   const runningTasks = useStore.getState().tasks.filter((task) =>
     task.status === 'running' &&
     task.agentConversationId === conversationId &&
-    task.agentRoundId === roundId,
+    task.agentRoundId === roundId &&
+    (!taskIdSet || taskIdSet.has(task.id)),
   )
 
   for (const task of runningTasks) {
-    updateTaskInStore(task.id, {
-      status: 'error',
-      error: AGENT_STOPPED_MESSAGE,
-      falRecoverable: false,
-      customRecoverable: false,
-      finishedAt: now,
-      elapsed: Math.max(0, now - task.createdAt),
-    })
+    failRunningAgentTask(task.id, error, now)
   }
   return runningTasks.length > 0
+}
+
+function markAgentRoundTasksStopped(conversationId: string, roundId: string, now = Date.now()) {
+  return failRunningAgentRoundTasks(conversationId, roundId, AGENT_STOPPED_MESSAGE, now)
 }
 
 function markAgentRoundStopped(conversationId: string, roundId: string) {
@@ -3287,6 +3383,21 @@ async function executeAgentRound(
       return taskId
     }
 
+    const failStartedImageCallsWithoutResult = (
+      outputItems: ResponsesOutputItem[],
+      images: AgentApiResultImage[],
+      rawResponsePayload?: string,
+    ) => {
+      const completedToolCallIds = new Set(images.map((image) => image.toolCallId).filter((id): id is string => Boolean(id)))
+      for (const item of outputItems) {
+        if (item.type !== 'image_generation_call' || typeof item.id !== 'string' || !item.id) continue
+        if (completedToolCallIds.has(item.id)) continue
+
+        const taskId = taskIdByToolCallId.get(item.id)
+        if (taskId) failRunningAgentTask(taskId, AGENT_IMAGE_NO_RESULT_MESSAGE, Date.now(), rawResponsePayload)
+      }
+    }
+
     if (shouldStreamAssistantMessage) {
       updateAgentConversation(conversationId, (current) => ({
         ...current,
@@ -3430,18 +3541,26 @@ async function executeAgentRound(
       for (let i = 0; i < batchItems.length; i++) {
         const settled = batchResults[i]
         const batchItem = batchItems[i]
+        const executionItem = batchExecutionItems[i]
+        const taskId = executionItem ? taskIdByToolCallId.get(executionItem.batchToolCallId) : undefined
         if (settled.status === 'fulfilled') {
           const r = settled.value
+          const error = r.error || AGENT_IMAGE_NO_RESULT_MESSAGE
+          if (!r.image && taskId) {
+            failRunningAgentTask(taskId, error, Date.now(), r.rawResponsePayload)
+          }
           outputImages.push({
             id: r.batchItemId,
             status: r.image ? 'done' : 'error',
-            ...(r.error ? { error: r.error } : {}),
+            ...(!r.image ? { error } : {}),
           })
         } else {
+          const error = settled.reason instanceof Error ? settled.reason.message : String(settled.reason)
+          if (taskId) failRunningAgentTask(taskId, error, Date.now())
           outputImages.push({
             id: batchItem.id,
             status: 'error',
-            error: settled.reason instanceof Error ? settled.reason.message : String(settled.reason),
+            error,
           })
         }
       }
@@ -3585,6 +3704,8 @@ async function executeAgentRound(
         await putTask(task)
       }
 
+      failStartedImageCallsWithoutResult(currentResponseOutputItems, result.images, result.rawResponsePayload)
+
       if (result.rawResponsePayload && streamingTaskIds.length > 0) {
         for (const taskId of streamingTaskIds) {
           const latestTask = useStore.getState().tasks.find((task) => task.id === taskId)
@@ -3673,13 +3794,18 @@ async function executeAgentRound(
     }
 
     const taskIds: string[] = [...streamingTaskIds]
+    failRunningAgentRoundTasks(conversationId, roundId, AGENT_IMAGE_NO_RESULT_MESSAGE, Date.now(), taskIds)
     const outputIds = taskIds.flatMap((taskId) => useStore.getState().tasks.find((task) => task.id === taskId)?.outputImages ?? [])
+    const hadImageWork = taskIds.length > 0 || accumulatedOutputItems.some((item) =>
+      item.type === 'image_generation_call' ||
+      (item.type === 'function_call' && item.name === 'generate_image_batch'),
+    )
     const limitNotice = reachedToolLimit ? `已达到最大工具调用次数（${maxToolCalls}），已停止自动续跑。` : ''
     const joinedText = textSegments.join('\n\n').trim()
     const finalContent = [joinedText, limitNotice]
       .filter(Boolean)
       .join(joinedText ? '\n\n' : '')
-      || (taskIds.length > 0 || outputIds.length > 0 ? '图像已生成。' : '')
+      || (outputIds.length > 0 ? '图像已生成。' : hadImageWork ? AGENT_IMAGE_FAILED_MESSAGE : '')
 
     const assistantMessage: AgentMessage = {
       id: assistantMessageId,
@@ -3712,7 +3838,9 @@ async function executeAgentRound(
         : [...current.messages, assistantMessage],
     }))
 
-    useStore.getState().showToast(outputIds.length > 0 ? 'Agent 已生成图片' : 'Agent 已回复', 'success')
+    if (outputIds.length > 0) useStore.getState().showToast('Agent 已生成图片', 'success')
+    else if (hadImageWork) useStore.getState().showToast('Agent 图像生成失败', 'error')
+    else useStore.getState().showToast('Agent 已回复', 'success')
   } catch (err) {
     if (controller.signal.aborted) {
       if (markAgentRoundStopped(conversationId, roundId)) {
@@ -3728,6 +3856,8 @@ async function executeAgentRound(
       message += `\n${networkErrorHint}`
     }
 
+    const failedAt = Date.now()
+    failRunningAgentRoundTasks(conversationId, roundId, message, failedAt)
     updateAgentConversation(conversationId, (current) => {
       const failedRound = current.rounds.find((round) => round.id === roundId)
       const existingAssistantMessage = failedRound?.assistantMessageId
@@ -3738,7 +3868,7 @@ async function executeAgentRound(
       return {
         ...current,
         title: current.rounds.length === 1 && current.rounds[0].id === roundId ? '新对话' : current.title,
-        updatedAt: Date.now(),
+        updatedAt: failedAt,
         rounds: current.rounds.map((round) =>
           round.id === roundId
             ? {
@@ -3746,7 +3876,7 @@ async function executeAgentRound(
                 ...(existingAssistantMessage ? { assistantMessageId: existingAssistantMessage.id } : {}),
                 status: 'error',
                 error: message,
-                finishedAt: Date.now(),
+                finishedAt: failedAt,
               }
             : round,
         ),
@@ -3759,7 +3889,7 @@ async function executeAgentRound(
                 role: 'assistant',
                 content: errorContent,
                 roundId,
-                createdAt: Date.now(),
+                createdAt: failedAt,
               },
             ],
       }
