@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import { useStore } from '../store'
+import { exportAgentConversation, useStore } from '../store'
+import { getAgentConversationExportDisabledReason } from '../lib/agentConversationExport'
 import { useVersionCheck } from '../hooks/useVersionCheck'
 import { useTooltip } from '../hooks/useTooltip'
 import { dismissAllTooltips } from '../lib/tooltipDismiss'
 import ViewportTooltip from './ViewportTooltip'
 import HelpModal from './HelpModal'
 import HistoryModal from './HistoryModal'
-import { EditIcon, HelpCircleIcon, HistoryIcon, InstallIcon, SettingsIcon } from './icons'
+import { EditIcon, ExportIcon, HelpCircleIcon, HistoryIcon, InstallIcon, SettingsIcon } from './icons'
 
 type BeforeInstallPromptEvent = Event & {
   prompt: () => Promise<void>
@@ -37,8 +38,10 @@ export default function Header() {
   const [hintVisible, setHintVisible] = useState(false)
   const [scrollDirection, setScrollDirection] = useState<'up' | 'down'>('up')
   const [showHistoryModal, setShowHistoryModal] = useState(false)
+  const [isExportingConversation, setIsExportingConversation] = useState(false)
   const historyButtonRef = useRef<HTMLButtonElement>(null)
   const createConversation = useStore((s) => s.createAgentConversation)
+  const exportDisabledReason = getAgentConversationExportDisabledReason(activeConversation, isExportingConversation)
 
   useEffect(() => {
     if (appMode === 'agent') {
@@ -142,6 +145,16 @@ export default function Header() {
     }
   }
 
+  const handleExportConversation = async () => {
+    if (!activeConversation || exportDisabledReason) return
+    setIsExportingConversation(true)
+    try {
+      await exportAgentConversation(activeConversation.id)
+    } finally {
+      setIsExportingConversation(false)
+    }
+  }
+
   return (
     <>
       <header data-no-drag-select className={`safe-area-top fixed top-0 left-0 right-0 z-40 bg-white/80 dark:bg-gray-950/80 backdrop-blur border-b border-gray-200 dark:border-white/[0.08] transition-transform duration-300 ease-in-out ${appMode === 'agent' && !agentMobileHeaderVisible ? '-translate-y-full sm:translate-y-0' : 'translate-y-0'}`}>
@@ -189,6 +202,16 @@ export default function Header() {
                 title="新对话"
               >
                 <EditIcon className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleExportConversation()}
+                disabled={Boolean(exportDisabledReason)}
+                className="p-1.5 text-gray-500 hover:text-gray-800 hover:bg-gray-100 disabled:text-gray-300 disabled:hover:bg-transparent disabled:hover:text-gray-300 disabled:cursor-not-allowed dark:hover:text-gray-200 dark:hover:bg-white/[0.04] dark:disabled:text-gray-600 rounded-lg transition-colors"
+                title={exportDisabledReason ?? '导出当前对话'}
+                aria-label={exportDisabledReason ?? '导出当前对话'}
+              >
+                <ExportIcon className="w-5 h-5" />
               </button>
               {showHistoryModal && (
                 <HistoryModal onClose={() => setShowHistoryModal(false)} ignoreOutsideClickRef={historyButtonRef} />

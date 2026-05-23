@@ -1,15 +1,16 @@
 import { useEffect, useMemo, useState, useRef, useCallback, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import type { AgentConversation, AgentMessage, AgentRound, ResponsesOutputItem, TaskRecord } from '../types'
-import { deleteAgentRoundFromConversation, editOutputs, getActiveAgentRounds, getAgentBranchLeafId, getAgentSiblingRounds, getCachedImage, ensureImageCached, regenerateAgentAssistantMessage, remapAgentRoundMentionsForPathChange, removeMultipleTasks, removeTask, reuseConfig, updateTaskInStore, useStore } from '../store'
+import { deleteAgentRoundFromConversation, editOutputs, exportAgentConversation, getActiveAgentRounds, getAgentBranchLeafId, getAgentSiblingRounds, getCachedImage, ensureImageCached, regenerateAgentAssistantMessage, remapAgentRoundMentionsForPathChange, removeMultipleTasks, removeTask, reuseConfig, updateTaskInStore, useStore } from '../store'
 import { getPromptMentionParts } from '../lib/promptImageMentions'
 import { copyTextToClipboard, getClipboardFailureMessage } from '../lib/clipboard'
 import { collectWebSearchCalls, getAgentRoundOutputItems, getWebSearchStatusForCalls, type AgentWebSearchStatus } from '../lib/agentWebSearch'
+import { getAgentConversationExportDisabledReason } from '../lib/agentConversationExport'
 import { createMaskPreviewDataUrl } from '../lib/canvasImage'
 import { downloadImageIds } from '../lib/downloadImages'
 import TaskCard from './TaskCard'
 import ViewportTooltip from './ViewportTooltip'
 import MarkdownRenderer from './MarkdownRenderer'
-import { TrashIcon, DownloadIcon, EditIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, SidebarLeftIcon, FavoriteIcon, CloseIcon, CopyIcon, RefreshIcon, ArrowDownIcon } from './icons'
+import { TrashIcon, DownloadIcon, EditIcon, ExportIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, SidebarLeftIcon, FavoriteIcon, CloseIcon, CopyIcon, RefreshIcon, ArrowDownIcon } from './icons'
 
 function AgentActionButton({
   tooltip,
@@ -349,6 +350,7 @@ export default function AgentWorkspace() {
   const [conversationSearchQuery, setConversationSearchQuery] = useState('')
   const [conversationActionsId, setConversationActionsId] = useState<string | null>(null)
   const [isScrolledToBottom, setIsScrolledToBottom] = useState(true)
+  const [isExportingConversation, setIsExportingConversation] = useState(false)
   const touchStartY = useRef(-1)
   const conversationLongPressTimer = useRef<number | null>(null)
   const autoScrollStateRef = useRef<{ conversationId: string | null; lastUserMessageSignature: string | null }>({ conversationId: null, lastUserMessageSignature: null })
@@ -369,6 +371,18 @@ export default function AgentWorkspace() {
     const scrollingElement = document.scrollingElement ?? document.documentElement
     window.scrollTo({ top: scrollingElement.scrollHeight, behavior: 'smooth' })
   }, [])
+
+  const exportDisabledReason = getAgentConversationExportDisabledReason(conversation, isExportingConversation)
+
+  const handleExportConversation = async () => {
+    if (!conversation || exportDisabledReason) return
+    setIsExportingConversation(true)
+    try {
+      await exportAgentConversation(conversation.id)
+    } finally {
+      setIsExportingConversation(false)
+    }
+  }
 
   const handleTouchStart = (e: React.TouchEvent) => {
     const touchY = e.touches[0]?.clientY ?? -1
@@ -954,9 +968,21 @@ export default function AgentWorkspace() {
             >
               {conversation?.title || 'Agent'}
             </button>
-            <button type="button" onClick={createConversation} className="p-2 text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-white/[0.04] rounded-lg transition-colors" title="新对话">
-              <EditIcon className="w-5 h-5" />
-            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => void handleExportConversation()}
+                disabled={Boolean(exportDisabledReason)}
+                className="p-2 text-gray-500 hover:text-gray-800 disabled:text-gray-300 disabled:hover:text-gray-300 disabled:hover:bg-transparent disabled:cursor-not-allowed dark:hover:text-gray-200 dark:disabled:text-gray-600 hover:bg-gray-100 dark:hover:bg-white/[0.04] rounded-lg transition-colors"
+                title={exportDisabledReason ?? '导出当前对话'}
+                aria-label={exportDisabledReason ?? '导出当前对话'}
+              >
+                <ExportIcon className="w-5 h-5" />
+              </button>
+              <button type="button" onClick={createConversation} className="p-2 text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-white/[0.04] rounded-lg transition-colors" title="新对话">
+                <EditIcon className="w-5 h-5" />
+              </button>
+            </div>
           </div>
         </div>
 

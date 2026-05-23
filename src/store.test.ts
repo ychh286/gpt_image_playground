@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { strToU8, zipSync } from 'fflate'
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { DEFAULT_PARAMS } from './types'
 import { createDefaultFalProfile, createDefaultOpenAIProfile, DEFAULT_RESPONSES_MODEL, DEFAULT_SETTINGS, normalizeSettings } from './lib/apiProfiles'
 import type { AgentConversation, ExportData, ResponsesOutputItem, StoredImage, StoredImageThumbnail, TaskRecord } from './types'
@@ -97,7 +97,7 @@ vi.mock('./lib/agentApi', () => ({
 }))
 import { clearAgentConversations, clearImages, clearTasks as clearDbTasks, getAllAgentConversations, getAllTasks, putAgentConversation, putImage, putTask as putDbTask } from './lib/db'
 import { callAgentResponsesApi, callBatchImageSingle } from './lib/agentApi'
-import { cleanStaleAgentInputDrafts, deleteAgentRoundFromConversation, editOutputs, getActiveAgentRounds, getErrorToastMessage, getPersistedState, getTaskApiProfile, importData, initStore, markInterruptedOpenAIRunningTasks, migratePersistedState, regenerateAgentAssistantMessage, remapAgentRoundMentionsForPathChange, removeTask, reuseConfig, submitAgentMessage, submitTask, useStore } from './store'
+import { cleanStaleAgentInputDrafts, deleteAgentRoundFromConversation, editOutputs, exportAgentConversation, getActiveAgentRounds, getErrorToastMessage, getPersistedState, getTaskApiProfile, importData, initStore, markInterruptedOpenAIRunningTasks, migratePersistedState, regenerateAgentAssistantMessage, remapAgentRoundMentionsForPathChange, removeTask, reuseConfig, submitAgentMessage, submitTask, useStore } from './store'
 
 const imageA = { id: 'image-a', dataUrl: 'data:image/png;base64,a' }
 const imageB = { id: 'image-b', dataUrl: 'data:image/png;base64,b' }
@@ -791,6 +791,121 @@ describe('data import', () => {
     expect(serializedPersisted).not.toContain('imported-legacy-base64')
   })
 
+})
+
+describe('agent conversation export', () => {
+  let originalDocument: typeof globalThis.document | undefined
+  let downloadedBlob: Blob | null
+  let downloadAnchor: { href: string; download: string; click: ReturnType<typeof vi.fn> } | null
+
+  beforeEach(async () => {
+    originalDocument = globalThis.document
+    downloadedBlob = null
+    downloadAnchor = null
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => {
+      downloadedBlob = blob as Blob
+      return 'blob:agent-conversation-export'
+    })
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const anchor = {
+      href: '',
+      download: '',
+      click: vi.fn(),
+    }
+    downloadAnchor = anchor
+    vi.stubGlobal('document', {
+      createElement: () => anchor,
+    })
+    useStore.setState({
+      tasks: [],
+      agentConversations: [],
+      activeAgentConversationId: null,
+      showToast: vi.fn(),
+    })
+    await clearDbTasks()
+    await clearImages()
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.stubGlobal('document', originalDocument)
+  })
+
+  it('exports the active Agent conversation path as a zip archive', async () => {
+    const convo = agentConversation({
+      id: 'conversation-export',
+      title: '黄山油画景点',
+      activeRoundId: 'round-a',
+      rounds: [{
+        id: 'round-a',
+        index: 1,
+        parentRoundId: null,
+        userMessageId: 'user-a',
+        assistantMessageId: 'assistant-a',
+        prompt: '画黄山',
+        inputImageIds: ['input-a'],
+        outputTaskIds: ['task-export'],
+        status: 'done',
+        error: null,
+        createdAt: 1,
+        finishedAt: 2,
+      }],
+      messages: [
+        { id: 'user-a', role: 'user', content: '画一张黄山油画', roundId: 'round-a', inputImageIds: ['input-a'], createdAt: 1 },
+        { id: 'assistant-a', role: 'assistant', content: '已生成黄山油画。', roundId: 'round-a', outputTaskIds: ['task-export'], createdAt: 2 },
+      ],
+    })
+    const exportTask = task({
+      id: 'task-export',
+      prompt: '黄山迎客松',
+      outputImages: ['output-a'],
+      sourceMode: 'agent',
+      agentConversationId: convo.id,
+      agentRoundId: 'round-a',
+      apiProvider: 'openai',
+      apiProfileName: '默认',
+      apiModel: 'gpt-5.5',
+      params: { ...DEFAULT_PARAMS, size: '1664x944' },
+    })
+    await putDbTask(exportTask)
+    await putImage({ id: 'input-a', dataUrl: 'data:image/png;base64,aW5wdXQ=', source: 'upload', createdAt: 1, width: 1, height: 1 })
+    await putImage({ id: 'output-a', dataUrl: 'data:image/png;base64,b3V0cHV0', source: 'generated', createdAt: 2, width: 1, height: 1 })
+    useStore.setState({
+      tasks: [exportTask],
+      agentConversations: [convo],
+      activeAgentConversationId: convo.id,
+    })
+
+    await exportAgentConversation(convo.id)
+
+    expect(downloadAnchor?.download).toMatch(/^黄山油画景点_.*\.zip$/)
+    expect(downloadAnchor?.click).toHaveBeenCalledTimes(1)
+    expect(downloadedBlob).toBeTruthy()
+    const unzipped = unzipSync(new Uint8Array(await downloadedBlob!.arrayBuffer()))
+    const manifest = JSON.parse(strFromU8(unzipped['manifest.json']))
+    const markdown = strFromU8(unzipped['conversation.md'])
+    expect(manifest.type).toBe('agent-conversation')
+    expect(manifest.scope).toBe('active-path')
+    expect(manifest.conversation.id).toBe(convo.id)
+    expect(markdown).toContain('画一张黄山油画')
+    expect(markdown).toContain('已生成黄山油画。')
+    expect(Object.keys(unzipped).some((path) => path.startsWith('images/round-01-'))).toBe(true)
+    expect(useStore.getState().showToast).toHaveBeenCalledWith('对话已导出：2 张图片', 'success')
+  })
+
+  it('does not download an empty Agent conversation', async () => {
+    const emptyConversation = agentConversation({ id: 'empty-export', rounds: [], messages: [] })
+    useStore.setState({
+      agentConversations: [emptyConversation],
+      activeAgentConversationId: emptyConversation.id,
+    })
+
+    await exportAgentConversation(emptyConversation.id)
+
+    expect(downloadedBlob).toBeNull()
+    expect(downloadAnchor?.click).not.toHaveBeenCalled()
+    expect(useStore.getState().showToast).toHaveBeenCalledWith('当前对话为空', 'error')
+  })
 })
 
 describe('agent draft lifecycle', () => {

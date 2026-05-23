@@ -43,6 +43,7 @@ import {
 import { callImageApi } from './lib/api'
 import { callAgentConversationTitleApi, callAgentResponsesApi, callBatchImageSingle, parseBatchImageCallArguments, type AgentApiResultImage, type BatchImageCallResult } from './lib/agentApi'
 import { collectAgentRoundOutputImageSlots, extractAgentReferenceIds, getAgentCurrentReferenceId, getAgentGeneratedImageReferenceId, replaceAgentPromptImageReferencesForApi } from './lib/agentImageReferences'
+import { buildAgentConversationArchive, collectAgentConversationExportImageIds, getAgentConversationExportDisabledReason } from './lib/agentConversationExport'
 import { IMAGE_FETCH_CORS_HINT } from './lib/imageApiShared'
 import { getFalErrorMessage, getFalQueuedImageResult } from './lib/falAiImageApi'
 import { getCustomQueuedImageResult } from './lib/openaiCompatibleImageApi'
@@ -4551,6 +4552,51 @@ export async function exportData(options: ExportOptions = { exportConfig: true, 
         'error',
       )
   }
+}
+
+/** 导出单个 Agent 对话的当前活跃路径，生成可读 Markdown、manifest 和按轮次归档的图片 ZIP。 */
+export async function exportAgentConversation(conversationId: string) {
+  try {
+    const state = useStore.getState()
+    const conversation = state.agentConversations.find((item) => item.id === conversationId) ?? null
+    const disabledReason = getAgentConversationExportDisabledReason(conversation)
+    if (disabledReason) {
+      state.showToast(disabledReason, 'error')
+      return
+    }
+    if (!conversation) return
+
+    const tasks = await getAllTasks()
+    const imageIds = collectAgentConversationExportImageIds(conversation, tasks, 'active-path')
+    const images = (await Promise.all(imageIds.map((id) => getImage(id)))).filter((image): image is NonNullable<typeof image> => image != null)
+    const bundle = buildAgentConversationArchive({ conversation, tasks, images, scope: 'active-path' })
+    const zipped = zipSync(bundle.files, { level: 6 })
+    const blob = new Blob([zipped.buffer as ArrayBuffer], { type: 'application/zip' })
+    triggerZipDownload(blob, `${bundle.fileNameBase}_${formatExportFileTime(new Date())}.zip`)
+
+    if (bundle.missingImageIds.length > 0) {
+      state.showToast(`对话已导出，缺失 ${bundle.missingImageIds.length} 张图片`, 'error')
+    } else {
+      state.showToast(bundle.imageCount > 0 ? `对话已导出：${bundle.imageCount} 张图片` : '对话已导出', 'success')
+    }
+  } catch (e) {
+    useStore
+      .getState()
+      .showToast(
+        `导出失败：${e instanceof Error ? e.message : String(e)}`,
+        'error',
+      )
+  }
+}
+
+/** 统一触发 ZIP 文件下载，避免单对话导出和全局备份在 DOM 下载细节上分叉。 */
+function triggerZipDownload(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = fileName
+  a.click()
+  URL.revokeObjectURL(url)
 }
 
 /** 导入选项 */
